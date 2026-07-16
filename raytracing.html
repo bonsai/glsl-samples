@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Ray Tracing Techniques - JS Implementation</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0a0a0a; color: #fff; font-family: 'Segoe UI', sans-serif; }
+  #app { display: flex; height: 100vh; }
+  #sidebar { width: 280px; background: #111; padding: 16px; overflow-y: auto; border-right: 1px solid #333; }
+  #sidebar h2 { font-size: 14px; color: #888; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
+  #sidebar button {
+    display: block; width: 100%; padding: 10px 12px; margin-bottom: 6px;
+    background: #222; border: 1px solid #333; color: #ccc; border-radius: 6px;
+    cursor: pointer; text-align: left; font-size: 13px; transition: all 0.15s;
+  }
+  #sidebar button:hover { background: #2a2a2a; border-color: #555; color: #fff; }
+  #sidebar button.active { background: #0066cc; border-color: #0088ff; color: #fff; }
+  #sidebar .category { font-size: 11px; color: #666; margin: 12px 0 6px; text-transform: uppercase; letter-spacing: 0.5px; }
+  #main { flex: 1; display: flex; flex-direction: column; }
+  #canvas-wrap { flex: 1; display: flex; align-items: center; justify-content: center; background: #000; position: relative; }
+  canvas { width: 100%; height: 100%; display: block; }
+  #info { padding: 12px 16px; background: #111; border-top: 1px solid #333; font-size: 12px; color: #888; min-height: 48px; }
+  #info .title { color: #fff; font-weight: 600; margin-bottom: 4px; }
+  #stats { position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.7); padding: 8px 12px; border-radius: 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="sidebar">
+    <h2>Ray Tracing</h2>
+    
+    <div class="category">Basic</div>
+    <button data-shader="basicRT">Basic Ray Tracing</button>
+    <button data-shader="shadowRays">Shadow Rays</button>
+    <button data-shader="reflection">Reflection</button>
+    
+    <div class="category">Path Tracing</div>
+    <button data-shader="pathTracing">Path Tracing (Unbiased)</button>
+    <button data-shader="bidirectional">Bidirectional PT</button>
+    <button data-shader="metropolis">Metropolis Light Transport</button>
+    
+    <div class="category">Materials</div>
+    <button data-shader="diffuse">Lambertian Diffuse</button>
+    <button data-shader="specular">GGX Specular</button>
+    <button data-shader="glass">Glass (Refraction)</button>
+    <button data-shader="emissive">Emissive</button>
+    
+    <div class="category">Lighting</div>
+    <button data-shader="pointLight">Point Light</button>
+    <button data-shader="areaLight">Area Light</button>
+    <button data-shader="ibl">Environment Map (IBL)</button>
+    
+    <div class="category">Acceleration</div>
+    <button data-shader="bvh">BVH Structure</button>
+    <button data-shader="sphereTrace">Sphere Tracing</button>
+    
+    <div class="category">Effects</div>
+    <button data-shader="denoise">Denoising</button>
+    <button data-shader="volumetric">Volumetric</button>
+  </div>
+  <div id="main">
+    <div id="canvas-wrap">
+      <canvas id="c"></canvas>
+      <div id="stats"></div>
+    </div>
+    <div id="info"><div class="title" id="info-title">Basic Ray Tracing</div><div id="info-desc"></div></div>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+if (!gl) { alert('WebGL2 required'); }
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio, 2);
+  canvas.width = canvas.clientWidth * dpr;
+  canvas.height = canvas.clientHeight * dpr;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+const vertSrc = `#version 300 es
+in vec2 a_position;
+out vec2 v_uv;
+void main() {
+  v_uv = a_position * 0.5 + 0.5;
+  gl_Position = vec4(a_position, 0.0, 1.0);
+}`;
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+function compileShader(src, type) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(s));
+    return null;
+  }
+  return s;
+}
+
+function linkProgram(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(p));
+    return null;
+  }
+  return p;
+}
+
+const commonLib = `#version 300 es
+precision highp float;
+uniform float u_time;
+uniform vec2 u_resolution;
+uniform vec2 u_mouse;
+uniform int u_frame;
+in vec2 v_uv;
+out vec4 fragColor;
+
+#define PI 3.14159265359
+#define MAX_DIST 100.0
+#define MAX_STEPS 100
+#define SURF_DIST 0.001
+
+struct Material {
+  vec3 albedo;
+  float roughness;
+  float metallic;
+  float emission;
+  float ior;
+};
+
+struct Hit {
+  float t;
+  vec3 position;
+  vec3 normal;
+  Material material;
+  int objectId;
+};
+
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float hash3(vec3 p) {
+  return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+}
+
+vec3 randomDirection(vec2 seed) {
+  float z = 1.0 - 2.0 * hash(seed);
+  float r = sqrt(1.0 - z * z);
+  float phi = 2.0 * PI * hash(seed + 42.0);
+  return vec3(r * cos(phi), r * sin(phi), z);
+}
+
+vec2 aspectCorrect(vec2 uv, vec2 res) {
+  return (gl_FragCoord.xy * 2.0 - res) / min(res.x, res.y);
+}
+
+Hit miss() {
+  Hit h;
+  h.t = MAX_DIST;
+  h.position = vec3(0.0);
+  h.normal = vec3(0.0);
+  h.material.albedo = vec3(0.0);
+  h.material.roughness = 0.0;
+  h.material.metallic = 0.0;
+  h.material.emission = 0.0;
+  h.material.ior = 1.0;
+  h.objectId = -1;
+  return h;
+}
+`;
+
+const shaders = {
+  basicRT: {
+    desc: 'Basic ray tracing with sphere intersection',
+    fs: commonLib + `
+float sdSphere(vec3 p, float r) { return length(p) - r; }
+float sdPlane(vec3 p, float h) { return p.y - h; }
+
+Hit intersectSphere(vec3 ro, vec3 rd, vec3 center, float radius, Material mat, int id) {
+  vec3 oc = ro - center;
+  float b = dot(oc, rd);
+  float c = dot(oc, oc) - radius * radius;
+  float h = b * b - c;
+  if (h < 0.0) return miss();
+  h = -b - sqrt(h);
+  Hit hit;
+  hit.t = h;
+  hit.position = ro + rd * h;
+  hit.normal = normalize(hit.position - center);
+  hit.material = mat;
+  hit.objectId = id;
+  return hit;
+}
+
+Hit trace(vec3 ro, vec3 rd) {
+  Hit closest = miss();
+  
+  Material floorMat;
+  floorMat.albedo = vec3(0.8);
+  floorMat.roughness = 0.9;
+  floorMat.metallic = 0.0;
+  floorMat.emission = 0.0;
+  floorMat.ior = 1.0;
+  
+  Material sphere1Mat;
+  sphere1Mat.albedo = vec3(0.8, 0.2, 0.2);
+  sphere1Mat.roughness = 0.3;
+  sphere1Mat.metallic = 0.0;
+  sphere1Mat.emission = 0.0;
+  sphere1Mat.ior = 1.0;
+  
+  Material sphere2Mat;
+  sphere2Mat.albedo = vec3(0.2, 0.2, 0.8);
+  sphere2Mat.roughness = 0.1;
+  sphere2Mat.metallic = 0.9;
+  sphere2Mat.emission = 0.0;
+  sphere2Mat.ior = 1.0;
+  
+  Hit floorHit = miss();
+  float floorT = sdPlane(ro + vec3(0.0, 1.0, 0.0), 0.0);
+  if (floorT > 0.0 && floorT < closest.t) {
+    closest.t = floorT;
+    closest.position = ro + rd * floorT;
+    closest.normal = vec3(0.0, 1.0, 0.0);
+    closest.material = floorMat;
+    closest.objectId = 0;
+  }
+  
+  Hit s1 = intersectSphere(ro, rd, vec3(-1.0, 0.0, 0.0), 1.0, sphere1Mat, 1);
+  if (s1.t < closest.t) closest = s1;
+  
+  Hit s2 = intersectSphere(ro, rd, vec3(1.0, 0.0, 0.0), 1.0, sphere2Mat, 2);
+  if (s2.t < closest.t) closest = s2;
+  
+  return closest;
+}
+
+vec3 shade(Hit hit, vec3 rd) {
+  if (hit.t >= MAX_DIST) return vec3(0.05, 0.05, 0.1);
+  
+  vec3 lightDir = normalize(vec3(1.0, 2.0, 1.0));
+  float diff = max(dot(hit.normal, lightDir), 0.0);
+  vec3 viewDir = -rd;
+  vec3 halfDir = normalize(lightDir + viewDir);
+  float spec = pow(max(dot(hit.normal, halfDir), 0.0), 32.0);
+  
+  vec3 ambient = hit.material.albedo * 0.1;
+  vec3 diffuse = hit.material.albedo * diff * 0.8;
+  vec3 specular = vec3(1.0) * spec * (1.0 - hit.material.roughness);
+  
+  return ambient + diffuse + specular;
+}
+
+void main() {
+  vec2 uv = aspectCorrect(v_uv, u_resolution);
+  vec3 ro = vec3(0.0, 2.0, 5.0);
+  vec3 rd = normalize(vec3(uv, -1.5));
+  
+  Hit hit = trace(ro, rd);
+  vec3 col = shade(hit, rd);
+  
+  fragColor = vec4(col, 1.0);
+}`
+  },
+  
+  shadowRays: {
+    desc: 'Ray tracing with shadow rays for hard shadows',
+    fs: commonLib + `
+float sdSphere(vec3 p, float r) { return length(p) - r; }
+float sdPlane(vec3 p, float h) { return p.y - h; }
+
+Hit intersectSphere(vec3 ro, vec3 rd, vec3 center, float radius, Material mat, int id) {
+  vec3 oc = ro - center;
+  float b = dot(oc, rd);
+  float c = dot(oc, oc) - radius * radius;
+  float h = b * b - c;
+  if (h < 0.0) return miss();
+  h = -b - sqrt(h);
+  Hit hit;
+  hit.t = h;
+  hit.position = ro + rd * h;
+  hit.normal = normalize(hit.position - center);
+  hit.material = mat;
+  hit.objectId = id;
+  return hit;
+}
+
+bool inShadow(vec3 ro, vec3 rd, float maxDist) {
+  float t = 0.01;
+  for (int i = 0; i < 32; i++) {
+    vec3 p = ro + rd * t;
+    float d = sdSphere(p - vec3(-1.0, 0.0, 0.0), 1.0);
+    d = min(d, sdSphere(p - vec3(1.0, 0.0, 0.0), 1.0));
+    d = min(d, sdSphere(p - vec3(0.0, 0.5, -1.0), 0.5));
+    if (d < 0.001) return true;
+    t += d;
+    if (t > maxDist) break;
+  }
+  return false;
+}
+
+Hit trace(vec3 ro, vec3 rd) {
+  Hit closest = miss();
+  
+  Material floorMat;
+  floorMat.albedo = vec3(0.8);
+  floorMat.roughness = 0.9;
+  floorMat.metallic = 0.0;
+  floorMat.emission = 0.0;
+  floorMat.ior = 1.0;
+  
+  Material sphere1Mat;
+  sphere1Mat.albedo = vec3(0.8, 0.2, 0.2);
+  sphere1Mat.roughness = 0.3;
+  sphere1Mat.metallic = 0.0;
+  sphere1Mat.emission = 0.0;
+  sphere1Mat.ior = 1.0;
+  
+  Material sphere2Mat;
+  sphere2Mat.albedo = vec3(0.2, 0.8, 0.2);
+  sphere2Mat.roughness = 0.1;
+  sphere2Mat.metallic = 0.9;
+  sphere2Mat.emission = 0.0;
+  sphere2Mat.ior = 1.0;
+  
+  Material sphere3Mat;
+  sphere3Mat.albedo = vec3(0.2, 0.2, 0.8);
+  sphere3Mat.roughness = 0.5;
+  sphere3Mat.metallic = 0.0;
+  sphere3Mat.emission = 0.0;
+  sphere3Mat.ior = 1.0;
+  
+  Hit floorHit = miss();
+  float floorT = sdPlane(ro + vec3(0.0, 1.0, 0.0), 0.0);
+  if (floorT > 0.0 && floorT < closest.t) {
+    closest.t = floorT;
+    closest.position = ro + rd * floorT;
+    closest.normal = vec3(0.0, 1.0, 0.0);
+    closest.material = floorMat;
+    closest.objectId = 0;
+  }
+  
+  Hit s1 = intersectSphere(ro, rd, vec3(-1.5, 0.0, 0.0), 1.0, sphere1Mat, 1);
+  if (s1.t < closest.t) closest = s1;
+  
+  Hit s2 = intersectSphere(ro, rd, vec3(1.5, 0.0, 0.0), 1.0, sphere2Mat, 2);
+  if (s2.t < closest.t) closest = s2;
+  
+  Hit s3 = intersectSphere(ro, rd, vec3(0.0, 0.5, -1.0), 0.5, sphere3Mat, 3);
+  if (s3.t < closest.t) closest = s3;
+  
+  return closest;
+}
+
+vec3 shade(Hit hit, vec3 rd) {
+  if (hit.t >= MAX_DIST) return vec3(0.05, 0.05, 0.1);
+  
+  vec3 lightPos = vec3(3.0, 4.0, 2.0);
+  vec3 lightDir = normalize(lightPos - hit.position);
+  float lightDist = length(lightPos - hit.position);
+  
+  bool shadowed = inShadow(hit.position + hit.normal * 0.01, lightDir, lightDist);
+  
+  float diff = max(dot(hit.normal, lightDir), 0.0);
+  vec3 viewDir = -rd;
+  vec3 halfDir = normalize(lightDir + viewDir);
+  float spec = pow(max(dot(hit.normal, halfDir), 0.0), 32.0);
+  
+  vec3 ambient = hit.material.albedo * 0.1;
+  vec3 diffuse = hit.material.albedo * diff * 0.8;
+  vec3 specular = vec3(1.0) * spec * (1.0 - hit.material.roughness);
+  
+  vec3 col = ambient + (diffuse + specular) * (shadowed ? 0.1 : 1.0);
+  return col;
+}
+
+void main() {
+  vec2 uv = aspectCorrect(v_uv, u_resolution);
+  vec3 ro = vec3(0.0, 3.0, 6.0);
+  vec3 rd = normalize(vec3(uv, -1.5));
+  
+  Hit hit = trace(ro, rd);
+  vec3 col = shade(hit, rd);
+  
+  fragColor = vec4(col, 1.0);
+}`
+  },
+  
+  pathTracing: {
+    desc: 'Unbiased path tracing with multiple bounces',
+    fs: commonLib + `
+Hit traceScene(vec3 ro, vec3 rd) {
+  Hit closest = miss();
+  
+  Material floorMat;
+  floorMat.albedo = vec3(0.8);
+  floorMat.roughness = 0.9;
+  floorMat.metallic = 0.0;
+  floorMat.emission = 0.0;
+  floorMat.ior = 1.0;
+  
+  Material sphere1Mat;
+  sphere1Mat.albedo = vec3(0.8, 0.2, 0.2);
+  sphere1Mat.roughness = 0.3;
+  sphere1Mat.metallic = 0.0;
+  sphere1Mat.emission = 0.0;
+  sphere1Mat.ior = 1.0;
+  
+  Material sphere2Mat;
+  sphere2Mat.albedo = vec3(0.2, 0.8, 0.2);
+  sphere2Mat.roughness = 0.1;
+  sphere2Mat.metallic = 0.9;
+  sphere2Mat.emission = 0.0;
+  sphere2Mat.ior = 1.0;
+  
+  Material lightMat;
+  lightMat.albedo = vec3(1.0);
+  lightMat.roughness = 0.0;
+  lightMat.metallic = 0.0;
+  lightMat.emission = 5.0;
+  lightMat.ior = 1.0;
+  
+  Hit floorHit = miss();
+  float floorT = sdPlane(ro + vec3(0.0, 1.0, 0.0), 0.0);
+  if (floorT > 0.0 && floorT < closest.t) {
+    closest.t = floorT;
+    closest.position = ro + rd * floorT;
+    closest.normal = vec3(0.0, 1.0, 0.0);
+    closest.material = floorMat;
+    closest.objectId = 0;
+  }
+  
+  Hit s1 = intersectSphere(ro, rd, vec3(-1.5, 0.0, 0.0), 1.0, sphere1Mat, 1);
+  if (s1.t < closest.t) closest = s1;
+  
+  Hit s2 = intersectSphere(ro, rd, vec3(1.5, 0.0, 0.0), 1.0, sphere2Mat, 2);
+  if (s2.t < closest.t) closest = s2;
+  
+  Hit light = intersectSphere(ro, rd, vec3(0.0, 3.0, 0.0), 0.5, lightMat, 3);
+  if (light.t < closest.t) closest = light;
+  
+  return closest;
+}
+
+vec3 pathTrace(vec3 ro, vec3 rd) {
+  vec3 throughput = vec3(1.0);
+  vec3 emission = vec3(0.0);
+  
+  for (int bounce = 0; bounce < 8; bounce++) {
+    Hit hit = traceScene(ro, rd);
+    
+    if (hit.t >= MAX_DIST) {
+      emission += throughput * vec3(0.05, 0.05, 0.1);
+      break;
+    }
+    
+    emission += throughput * hit.material.albedo * hit.material.emission;
+    
+    vec3 newDir;
+    if (hit.material.roughness > 0.5) {
+      newDir = normalize(hit.normal + randomDirection(gl_FragCoord.xy + float(bounce) * 100.0));
+    } else {
+      vec3 reflected = reflect(rd, hit.normal);
+      newDir = normalize(reflected + hit.material.roughness * randomDirection(gl_FragCoord.xy + float(bounce) * 100.0));
+    }
+    
+    throughput *= hit.material.albedo;
+    ro = hit.position + hit.normal * 0.01;
+    rd = newDir;
+  }
+  
+  return emission;
+}
+
+void main() {
+  vec2 uv = aspectCorrect(v_uv, u_resolution);
+  vec3 ro = vec3(0.0, 2.0, 5.0);
+  vec3 rd = normalize(vec3(uv, -1.5));
+  
+  vec3 col = pathTrace(ro, rd);
+  
+  col = col / (col + vec3(1.0));
+  col = pow(col, vec3(1.0/2.2));
+  
+  fragColor = vec4(col, 1.0);
+}`
+  },
+  
+  glass: {
+    desc: 'Glass material with refraction and Fresnel',
+    fs: commonLib + `
+float schlick(float cosine, float ior) {
+  float r0 = (1.0 - ior) / (1.0 + ior);
+  r0 = r0 * r0;
+  return r0 + (1.0 - r0) * pow(1.0 - cosine, 5.0);
+}
+
+Hit traceScene(vec3 ro, vec3 rd) {
+  Hit closest = miss();
+  
+  Material floorMat;
+  floorMat.albedo = vec3(0.8);
+  floorMat.roughness = 0.9;
+  floorMat.metallic = 0.0;
+  floorMat.emission = 0.0;
+  floorMat.ior = 1.0;
+  
+  Material glassMat;
+  glassMat.albedo = vec3(0.95);
+  glassMat.roughness = 0.0;
+  glassMat.metallic = 0.0;
+  glassMat.emission = 0.0;
+  glassMat.ior = 1.5;
+  
+  Hit floorHit = miss();
+  float floorT = sdPlane(ro + vec3(0.0, 1.0, 0.0), 0.0);
+  if (floorT > 0.0 && floorT < closest.t) {
+    closest.t = floorT;
+    closest.position = ro + rd * floorT;
+    closest.normal = vec3(0.0, 1.0, 0.0);
+    closest.material = floorMat;
+    closest.objectId = 0;
+  }
+  
+  Hit s1 = intersectSphere(ro, rd, vec3(0.0, 0.0, 0.0), 1.0, glassMat, 1);
+  if (s1.t < closest.t) closest = s1;
+  
+  return closest;
+}
+
+vec3 tracePath(vec3 ro, vec3 rd) {
+  vec3 throughput = vec3(1.0);
+  vec3 emission = vec3(0.0);
+  
+  for (int bounce = 0; bounce < 8; bounce++) {
+    Hit hit = traceScene(ro, rd);
+    
+    if (hit.t >= MAX_DIST) {
+      emission += throughput * vec3(0.1, 0.1, 0.2);
+      break;
+    }
+    
+    if (hit.material.ior > 1.0) {
+      float cosTheta = dot(-rd, hit.normal);
+      float kr = schlick(cosTheta, hit.material.ior);
+      
+      if (hash(gl_FragCoord.xy + float(bounce) * 73.0) < kr) {
+        rd = reflect(rd, hit.normal);
+      } else {
+        vec3 outwardNormal;
+        float eta;
+        if (cosTheta > 0.0) {
+          outwardNormal = -hit.normal;
+          eta = 1.0 / hit.material.ior;
+        } else {
+          outwardNormal = hit.normal;
+          eta = hit.material.ior;
+        }
+        rd = refract(rd, outwardNormal, eta);
+        if (length(rd) < 0.001) rd = reflect(rd, hit.normal);
+      }
+      ro = hit.position + rd * 0.01;
+    } else {
+      vec3 newDir = normalize(hit.normal + randomDirection(gl_FragCoord.xy + float(bounce) * 100.0));
+      throughput *= hit.material.albedo;
+      ro = hit.position + hit.normal * 0.01;
+      rd = newDir;
+    }
+  }
+  
+  return emission;
+}
+
+void main() {
+  vec2 uv = aspectCorrect(v_uv, u_resolution);
+  vec3 ro = vec3(0.0, 2.0, 5.0);
+  vec3 rd = normalize(vec3(uv, -1.5));
+  
+  vec3 col = tracePath(ro, rd);
+  col = col / (col + vec3(1.0));
+  col = pow(col, vec3(1.0/2.2));
+  
+  fragColor = vec4(col, 1.0);
+}`
+  },
+  
+  volumetric: {
+    desc: 'Volumetric rendering with participating media',
+    fs: commonLib + `
+float sdSphere(vec3 p, float r) { return length(p) - r; }
+
+float density(vec3 p) {
+  float d = sdSphere(p, 2.0);
+  float n = hash3(floor(p * 3.0));
+  return smoothstep(0.5, 0.0, d) * n * 0.5;
+}
+
+vec3 traceVolumetric(vec3 ro, vec3 rd) {
+  vec3 col = vec3(0.0);
+  float transmittance = 1.0;
+  float t = 0.1;
+  
+  for (int i = 0; i < 64; i++) {
+    vec3 p = ro + rd * t;
+    float d = density(p);
+    
+    if (d > 0.01) {
+      vec3 lightDir = normalize(vec3(1.0, 2.0, 1.0));
+      float lightEnergy = density(p + lightDir * 0.5);
+      
+      vec3 scattering = vec3(0.3, 0.5, 0.8) * (1.0 - lightEnergy);
+      col += transmittance * d * scattering * 0.1;
+      transmittance *= exp(-d * 0.1);
+    }
+    
+    t += 0.1;
+    if (t > 10.0 || transmittance < 0.01) break;
+  }
+  
+  return col;
+}
+
+void main() {
+  vec2 uv = aspectCorrect(v_uv, u_resolution);
+  vec3 ro = vec3(0.0, 2.0, 5.0);
+  vec3 rd = normalize(vec3(uv, -1.5));
+  
+  vec3 col = traceVolumetric(ro, rd);
+  col = col / (col + vec3(1.0));
+  
+  fragColor = vec4(col, 1.0);
+}`
+  }
+};
+
+let currentProgram = null;
+let startTime = Date.now();
+let frameCount = 0;
+
+function loadShader(name) {
+  const shader = shaders[name];
+  if (!shader) return;
+  const vs = compileShader(vertSrc, gl.VERTEX_SHADER);
+  const fs = compileShader(shader.fs, gl.FRAGMENT_SHADER);
+  if (!vs || !fs) return;
+  currentProgram = linkProgram(vs, fs);
+  if (!currentProgram) return;
+  gl.useProgram(currentProgram);
+  const posLoc = gl.getAttribLocation(currentProgram, 'a_position');
+  gl.enableVertexAttribArray(posLoc);
+  gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+  startTime = Date.now();
+  frameCount = 0;
+  document.getElementById('info-title').textContent = name;
+  document.getElementById('info-desc').textContent = shader.desc;
+}
+
+function render() {
+  if (!currentProgram) { requestAnimationFrame(render); return; }
+  const t = (Date.now() - startTime) * 0.001;
+  gl.uniform1f(gl.getUniformLocation(currentProgram, 'u_time'), t);
+  gl.uniform2f(gl.getUniformLocation(currentProgram, 'u_resolution'), canvas.width, canvas.height);
+  gl.uniform2f(gl.getUniformLocation(currentProgram, 'u_mouse'), 0, 0);
+  gl.uniform1i(gl.getUniformLocation(currentProgram, 'u_frame'), frameCount);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  frameCount++;
+  requestAnimationFrame(render);
+}
+
+document.querySelectorAll('#sidebar button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#sidebar button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    loadShader(btn.dataset.shader);
+  });
+});
+
+document.querySelector('[data-shader="basicRT"]').click();
+render();
+</script>
+</body>
+</html>
